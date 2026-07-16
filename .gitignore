@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# ESPHome
+.esphome/
+.pioenvs/
+.piolibdeps/
+
+# Secrets
+secrets.yaml
+**/secrets.yaml
+
+# IDEs
+.vscode/
+.idea/

@@ -1,0 +1,566 @@
+substitutions:
+  device_name: yellowtft1
+  friendly_name: Yellow TFT 1
+
+# ============================================================
+# ESPHOME
+# ============================================================
+
+esphome:
+  name: $device_name
+  friendly_name: $friendly_name
+  compile_process_limit: 1
+
+  on_boot:
+    priority: -100
+    then:
+      # Screen backlight is active-high.
+      - light.turn_on:
+          id: display_backlight
+          brightness: 100%
+          transition_length: 0s
+
+      # RGB LED channels are active-low.
+      - light.turn_off:
+          id: status_led_red
+          transition_length: 0s
+
+      - light.turn_off:
+          id: status_led_green
+          transition_length: 0s
+
+      - light.turn_off:
+          id: status_led_blue
+          transition_length: 0s
+
+
+# ============================================================
+# ESP32
+# ============================================================
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+
+# ============================================================
+# NETWORK AND DEVICE MANAGEMENT
+# ============================================================
+
+network:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+logger:
+  level: DEBUG
+
+
+# ============================================================
+# TIME
+# ============================================================
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+  - platform: sntp
+    id: sntp_time
+
+
+# ============================================================
+# SPI BUS — DISPLAY
+# ============================================================
+
+spi:
+  id: display_spi
+  clk_pin: GPIO14
+  mosi_pin: GPIO13
+  miso_pin: GPIO12
+
+
+# ============================================================
+# I2C BUSES
+# ============================================================
+
+i2c:
+  # Hard-wired CST816/CST820 touchscreen bus
+  - id: touch_bus
+    sda: GPIO33
+    scl: GPIO32
+    scan: true
+
+  # External CN1 environmental-sensor bus
+  #
+  # Actual CN1 order:
+  # GND
+  # GPIO22 / SCL
+  # GPIO21 / SDA — incorrectly printed as IO22
+  # 3V3
+  - id: environmental_bus
+    sda: GPIO21
+    scl: GPIO22
+    scan: true
+
+
+# ============================================================
+# OUTPUTS
+# ============================================================
+
+output:
+  # Speaker PWM
+  - platform: ledc
+    pin: GPIO26
+    id: buzzer
+
+  # Display backlight — active-high
+  - platform: ledc
+    pin: GPIO27
+    id: backlight_pwm
+
+  # RGB LED — active-low
+  - platform: ledc
+    pin: GPIO4
+    id: led_red_pin
+    inverted: true
+
+  - platform: ledc
+    pin: GPIO16
+    id: led_green_pin
+    inverted: true
+
+  - platform: ledc
+    pin: GPIO17
+    id: led_blue_pin
+    inverted: true
+
+
+# ============================================================
+# LIGHTS
+# ============================================================
+
+light:
+  - platform: monochromatic
+    output: backlight_pwm
+    name: "Display Backlight"
+    id: display_backlight
+    restore_mode: ALWAYS_ON
+    default_transition_length: 0s
+
+  - platform: monochromatic
+    output: led_red_pin
+    name: "Status LED Red"
+    id: status_led_red
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 0s
+
+  - platform: monochromatic
+    output: led_green_pin
+    name: "Status LED Green"
+    id: status_led_green
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 0s
+
+  - platform: monochromatic
+    output: led_blue_pin
+    name: "Status LED Blue"
+    id: status_led_blue
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 0s
+
+
+# ============================================================
+# SPEAKER
+# ============================================================
+
+rtttl:
+  output: buzzer
+
+
+# ============================================================
+# SENSORS
+# ============================================================
+
+sensor:
+  # ----------------------------------------------------------
+  # Onboard ambient-light sensor
+  # ----------------------------------------------------------
+
+  - platform: adc
+    pin: GPIO34
+    id: board_ldr
+    name: "Board Ambient Light"
+    update_interval: 10s
+    entity_category: diagnostic
+
+  # ----------------------------------------------------------
+  # Wi-Fi diagnostics
+  # ----------------------------------------------------------
+
+  - platform: wifi_signal
+    name: "WiFi Signal dB"
+    id: wifi_signal_db
+    update_interval: 60s
+    entity_category: diagnostic
+
+  - platform: copy
+    source_id: wifi_signal_db
+    name: "WiFi Signal Percent"
+    id: wifi_signal_percent
+    filters:
+      - lambda: |-
+          return min(max(2.0f * (x + 100.0f), 0.0f), 100.0f);
+    unit_of_measurement: "%"
+    entity_category: diagnostic
+
+  # ----------------------------------------------------------
+  # SimpleRobot AHT20 + BMP280
+  # ----------------------------------------------------------
+
+  - platform: bmp280_i2c
+    i2c_id: environmental_bus
+    address: 0x77
+    update_interval: 60s
+
+    temperature:
+      name: "BMP280 Temperature"
+      id: bmp_temp
+      oversampling: 2x
+      accuracy_decimals: 1
+
+    pressure:
+      name: "Atmospheric Pressure"
+      id: bmp_pressure
+      accuracy_decimals: 1
+
+  - platform: aht10
+    variant: aht20
+    i2c_id: environmental_bus
+    address: 0x38
+    update_interval: 60s
+
+    temperature:
+      name: "AHT20 Temperature"
+      id: aht20_temp
+      accuracy_decimals: 1
+      filters:
+        - filter_out: 0.0
+        - median:
+            window_size: 3
+            send_every: 3
+            send_first_at: 1
+
+    humidity:
+      name: "Humidity"
+      id: aht20_humidity
+      accuracy_decimals: 1
+      filters:
+        - filter_out: 0.0
+        - median:
+            window_size: 3
+            send_every: 3
+            send_first_at: 1
+
+  # Median of the two temperature sensors
+  - platform: combination
+    type: median
+    name: "Temperature"
+    id: temperature
+    sources:
+      - source: bmp_temp
+      - source: aht20_temp
+
+
+# ============================================================
+# DISPLAY
+# ============================================================
+
+display:
+  - platform: mipi_spi
+    id: my_display
+    spi_id: display_spi
+
+    cs_pin: GPIO15
+    dc_pin: GPIO2
+
+    # Retained because it is part of your working configuration.
+    reset_pin: GPIO3
+
+    model: ST7789V
+    data_rate: 40MHz
+
+    dimensions:
+      width: 240
+      height: 320
+
+    rotation: 0°
+    show_test_card: false
+    auto_clear_enabled: true
+
+    lambda: |-
+      // ------------------------------------------------------
+      // Screen dimensions
+      // ------------------------------------------------------
+
+      constexpr int SCREEN_WIDTH = 240;
+      constexpr int SCREEN_HEIGHT = 320;
+
+      // ------------------------------------------------------
+      // Button dimensions
+      // ------------------------------------------------------
+
+      constexpr int BUTTON_X = 30;
+      constexpr int BUTTON_Y = 220;
+      constexpr int BUTTON_WIDTH = 180;
+      constexpr int BUTTON_HEIGHT = 50;
+
+      // ------------------------------------------------------
+      // Theme
+      // ------------------------------------------------------
+
+      const Color COLOR_BACKGROUND(0x11, 0x11, 0x11);
+      const Color COLOR_BORDER(0x44, 0x44, 0x44);
+      const Color COLOR_TEXT(0xFF, 0xFF, 0xFF);
+      const Color COLOR_SECONDARY_TEXT(0xBB, 0xBB, 0xBB);
+      const Color COLOR_ACCENT(0x21, 0x96, 0xF3);
+      const Color COLOR_SUCCESS(0x4C, 0xAF, 0x50);
+
+      // ------------------------------------------------------
+      // Background
+      // ------------------------------------------------------
+
+      it.fill(COLOR_BACKGROUND);
+
+      it.rectangle(
+        4,
+        4,
+        SCREEN_WIDTH - 8,
+        SCREEN_HEIGHT - 8,
+        COLOR_BORDER
+      );
+
+      // ------------------------------------------------------
+      // Header
+      // ------------------------------------------------------
+
+      it.print(
+        SCREEN_WIDTH / 2,
+        25,
+        id(font_main),
+        COLOR_TEXT,
+        TextAlign::TOP_CENTER,
+        "JC2432W328"
+      );
+
+      it.print(
+        SCREEN_WIDTH / 2,
+        55,
+        id(font_small),
+        COLOR_SECONDARY_TEXT,
+        TextAlign::TOP_CENTER,
+        "Hardware test"
+      );
+
+      // ------------------------------------------------------
+      // Environmental values
+      // ------------------------------------------------------
+
+      if (id(temperature).has_state()) {
+        it.printf(
+          SCREEN_WIDTH / 2,
+          115,
+          id(font_large),
+          COLOR_TEXT,
+          TextAlign::CENTER,
+          "%.1f°C",
+          id(temperature).state
+        );
+      } else {
+        it.print(
+          SCREEN_WIDTH / 2,
+          115,
+          id(font_large),
+          COLOR_TEXT,
+          TextAlign::CENTER,
+          "--.-°C"
+        );
+      }
+
+      if (id(aht20_humidity).has_state()) {
+        it.printf(
+          SCREEN_WIDTH / 2,
+          160,
+          id(font_main),
+          COLOR_TEXT,
+          TextAlign::CENTER,
+          "Humidity %.1f%%",
+          id(aht20_humidity).state
+        );
+      } else {
+        it.print(
+          SCREEN_WIDTH / 2,
+          160,
+          id(font_main),
+          COLOR_TEXT,
+          TextAlign::CENTER,
+          "Humidity --.-%"
+        );
+      }
+
+      if (id(bmp_pressure).has_state()) {
+        it.printf(
+          SCREEN_WIDTH / 2,
+          190,
+          id(font_small),
+          COLOR_SECONDARY_TEXT,
+          TextAlign::CENTER,
+          "Pressure %.1f hPa",
+          id(bmp_pressure).state
+        );
+      }
+
+      // ------------------------------------------------------
+      // Test button
+      // ------------------------------------------------------
+
+      const bool button_state = id(screen_button_toggle).state;
+
+      it.filled_rectangle(
+        BUTTON_X,
+        BUTTON_Y,
+        BUTTON_WIDTH,
+        BUTTON_HEIGHT,
+        button_state ? COLOR_SUCCESS : COLOR_ACCENT
+      );
+
+      it.print(
+        SCREEN_WIDTH / 2,
+        BUTTON_Y + (BUTTON_HEIGHT / 2),
+        id(font_main),
+        COLOR_TEXT,
+        TextAlign::CENTER,
+        button_state ? "LIGHT ON" : "TOGGLE LIGHT"
+      );
+
+
+# ============================================================
+# TOUCHSCREEN
+# ============================================================
+
+touchscreen:
+  - platform: cst816
+    id: my_touch
+    i2c_id: touch_bus
+    address: 0x15
+
+    transform:
+      swap_xy: false
+      mirror_x: false
+      mirror_y: false
+
+    on_touch:
+      then:
+        - lambda: |-
+            constexpr int BUTTON_X = 30;
+            constexpr int BUTTON_Y = 220;
+            constexpr int BUTTON_WIDTH = 180;
+            constexpr int BUTTON_HEIGHT = 50;
+
+            ESP_LOGI(
+              "touch",
+              "Touch coordinates: X=%d Y=%d",
+              touch.x,
+              touch.y
+            );
+
+            const bool inside_button =
+              touch.x >= BUTTON_X &&
+              touch.x <= BUTTON_X + BUTTON_WIDTH &&
+              touch.y >= BUTTON_Y &&
+              touch.y <= BUTTON_Y + BUTTON_HEIGHT;
+
+            if (inside_button) {
+              ESP_LOGI("touch", "Dashboard test button pressed");
+
+              id(screen_button_toggle).toggle();
+              id(trigger_home_action).execute();
+            }
+
+
+# ============================================================
+# SWITCHES
+# ============================================================
+
+switch:
+  - platform: template
+    name: "Screen Button Toggle"
+    id: screen_button_toggle
+    optimistic: true
+
+    on_turn_on:
+      - component.update: my_display
+
+    on_turn_off:
+      - component.update: my_display
+
+  # Retained from the known-working configuration.
+  - platform: gpio
+    pin: GPIO25
+    id: touch_reset_switch
+    restore_mode: ALWAYS_ON
+    internal: true
+
+  - platform: restart
+    name: "$friendly_name Restart"
+
+  - platform: shutdown
+    name: "$friendly_name Shutdown"
+
+  - platform: safe_mode
+    name: "$friendly_name Restart in Safe Mode"
+
+
+# ============================================================
+# HOME ASSISTANT ACTIONS
+# ============================================================
+
+script:
+  - id: trigger_home_action
+    mode: restart
+    then:
+      - homeassistant.service:
+          service: switch.toggle
+          data:
+            entity_id:  event.aqara_smart_wall_switch_z1_pro_button_7
+
+
+# ============================================================
+# FONTS
+# ============================================================
+
+font:
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 16
+
+  - file: "gfonts://Roboto"
+    id: font_main
+    size: 20
+
+  - file: "gfonts://Roboto"
+    id: font_large
+    size: 36
+
+  - file: "gfonts://Roboto"
+    id: font_time
+    size: 48
