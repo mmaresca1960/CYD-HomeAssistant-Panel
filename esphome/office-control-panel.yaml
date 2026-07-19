@@ -1,7 +1,10 @@
 substitutions:
-  device_name: yellowtft1
-  friendly_name: Yellow TFT 1
-
+  device_name: officecontrolpanel
+  friendly_name: Office Control Panel
+  idle_brightness: "20%"
+  idle_timeout: "60s"
+  sleep_timeout: "120s"
+  
 # ============================================================
 # ESPHOME
 # ============================================================
@@ -14,12 +17,24 @@ esphome:
   on_boot:
     priority: -100
     then:
+      # Wake up sound (success).
+      - script.execute: feedback_success
       # Screen backlight is active-high.
       - light.turn_on:
           id: display_backlight
           brightness: 100%
           transition_length: 0s
 
+      - globals.set:
+          id: display_awake
+          value: "true"
+
+      - globals.set:
+          id: display_dimmed
+          value: "false"
+
+      - script.execute: display_idle_timer
+          
       # RGB LED channels are active-low.
       - light.turn_off:
           id: status_led_red
@@ -33,7 +48,6 @@ esphome:
           id: status_led_blue
           transition_length: 0s
 
-
 # ============================================================
 # ESP32
 # ============================================================
@@ -43,7 +57,26 @@ esp32:
   framework:
     type: arduino
 
+# ============================================================
+# GLOBALS
+# ============================================================    
 
+globals:
+  - id: button_pressed
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+  - id: display_awake
+    type: bool
+    restore_value: no
+    initial_value: "true" 
+
+  - id: display_dimmed
+    type: bool
+    restore_value: no
+    initial_value: "false"
+    
 # ============================================================
 # NETWORK AND DEVICE MANAGEMENT
 # ============================================================
@@ -65,7 +98,6 @@ ota:
 logger:
   level: DEBUG
 
-
 # ============================================================
 # TIME
 # ============================================================
@@ -77,7 +109,6 @@ time:
   - platform: sntp
     id: sntp_time
 
-
 # ============================================================
 # SPI BUS — DISPLAY
 # ============================================================
@@ -87,7 +118,6 @@ spi:
   clk_pin: GPIO14
   mosi_pin: GPIO13
   miso_pin: GPIO12
-
 
 # ============================================================
 # I2C BUSES
@@ -111,7 +141,6 @@ i2c:
     sda: GPIO21
     scl: GPIO22
     scan: true
-
 
 # ============================================================
 # OUTPUTS
@@ -143,7 +172,6 @@ output:
     pin: GPIO17
     id: led_blue_pin
     inverted: true
-
 
 # ============================================================
 # LIGHTS
@@ -177,15 +205,51 @@ light:
     id: status_led_blue
     restore_mode: ALWAYS_OFF
     default_transition_length: 0s
+    
+# ============================================================
+# BUTTONS
+# ============================================================
 
+button:
+  - platform: template
+    name: "Play Touch Sound"
+    id: play_touch_sound
+    on_press:
+      - rtttl.play: "click:d=32,o=6,b=240:c7"
 
+  - platform: template
+    name: "Play Success Sound"
+    id: play_success_sound
+    on_press:
+      - rtttl.play: "success:d=16,o=6,b=220:c,e,g"
+
+  - platform: template
+    name: "Play Alert Sound"
+    id: play_alert_sound
+    on_press:
+      - rtttl.play: "alert:d=8,o=6,b=180:g,g,p,g"
+
+  - platform: template
+    name: "Test Panel Click"
+    on_press:
+      - script.execute: feedback_click
+
+  - platform: template
+    name: "Test Panel Success"
+    on_press:
+      - script.execute: feedback_success
+
+  - platform: template
+    name: "Test Panel Error"
+    on_press:
+      - script.execute: feedback_error   
+        
 # ============================================================
 # SPEAKER
 # ============================================================
 
 rtttl:
   output: buzzer
-
 
 # ============================================================
 # SENSORS
@@ -280,7 +344,35 @@ sensor:
       - source: bmp_temp
       - source: aht20_temp
 
+# ============================================================
+# BINARY SENSORS
+# ============================================================ 
+        
+binary_sensor:
+  - platform: homeassistant
+    id: office_switch_1_state
+    entity_id: light.aqara_smart_wall_switch_z1_pro_7
+    internal: true
+    on_state:
+      then:
+        - component.update: my_display
 
+  - platform: gpio
+    id: office_motion
+    name: "Office Motion"
+    device_class: motion
+    pin:
+      number: GPIO35
+      mode:
+        input: true
+
+    filters:
+      - delayed_off: 5s
+
+    on_press:
+      then:
+        - script.execute: wake_display
+        
 # ============================================================
 # DISPLAY
 # ============================================================
@@ -433,25 +525,41 @@ display:
       // Test button
       // ------------------------------------------------------
 
-      const bool button_state = id(screen_button_toggle).state;
+      const bool button_state = 
+        id(office_switch_1_state).has_state() && 
+        id(office_switch_1_state).state; 
+        
+      const bool pressed = id(button_pressed);
+      
+      Color button_background;
+      Color button_text;
+
+      if (pressed) {
+        // Brief inverted appearance while the button is being pressed
+        button_background = COLOR_TEXT;
+        button_text = button_state ? COLOR_SUCCESS : COLOR_ACCENT;
+      } else {
+        // Normal appearance
+        button_background = button_state ? COLOR_SUCCESS : COLOR_ACCENT;
+        button_text = COLOR_TEXT;
+      }
 
       it.filled_rectangle(
         BUTTON_X,
         BUTTON_Y,
         BUTTON_WIDTH,
         BUTTON_HEIGHT,
-        button_state ? COLOR_SUCCESS : COLOR_ACCENT
+        button_background
       );
 
       it.print(
         SCREEN_WIDTH / 2,
         BUTTON_Y + (BUTTON_HEIGHT / 2),
         id(font_main),
-        COLOR_TEXT,
+        button_text,
         TextAlign::CENTER,
         button_state ? "LIGHT ON" : "TOGGLE LIGHT"
       );
-
 
 # ============================================================
 # TOUCHSCREEN
@@ -492,16 +600,31 @@ touchscreen:
             if (inside_button) {
               ESP_LOGI("touch", "Dashboard test button pressed");
 
-              id(screen_button_toggle).toggle();
+              // Immediate visual feedback
+              id(button_pressed) = true;
+              id(my_display).update();
+
+              // Immediate audio feedback
+              id(feedback_click).execute();
+
+              // Perform the requested action
               id(trigger_home_action).execute();
+
+              // Return the button to normal after a short delay
+              id(release_button).execute();
             }
-
-
+            
 # ============================================================
 # SWITCHES
 # ============================================================
 
 switch:
+  - platform: template
+    name: "Panel Sounds"
+    id: panel_sounds
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    
   - platform: template
     name: "Screen Button Toggle"
     id: screen_button_toggle
@@ -529,21 +652,108 @@ switch:
   - platform: safe_mode
     name: "$friendly_name Restart in Safe Mode"
 
-
 # ============================================================
 # HOME ASSISTANT ACTIONS
 # ============================================================
 
 script:
+  - id: touch_feedback
+    mode: restart
+    then:
+    - rtttl.play: "click:d=32,o=6,b=300:c7"
+
+  - id: feedback_click
+    mode: restart
+    then:
+    - if:
+        condition:
+          switch.is_on: panel_sounds
+        then:
+          - rtttl.play: "click:d=32,o=5,b=300:g"
+
+  - id: feedback_success
+    mode: restart
+    then:
+      - if:
+          condition:
+            switch.is_on: panel_sounds
+          then:
+            - rtttl.play: "success:d=16,o=5,b=220:g,b"
+
+  - id: feedback_error
+    mode: restart
+    then:
+      - if:
+          condition:
+            switch.is_on: panel_sounds
+          then:
+            - rtttl.play: "error:d=16,o=5,b=180:b,g"      
+
   - id: trigger_home_action
     mode: restart
     then:
       - homeassistant.service:
-          service: switch.toggle
+          service: light.toggle
           data:
-            entity_id:  event.aqara_smart_wall_switch_z1_pro_button_7
+            entity_id:  light.aqara_smart_wall_switch_z1_pro_7
+
+  - id: release_button
+    mode: restart
+    then:
+      - delay: 120ms
+      - lambda: |-
+          id(button_pressed) = false;
+      - component.update: my_display 
+
+  - id: wake_display
+    mode: restart
+    then:
+      - light.turn_on:
+          id: display_backlight
+          brightness: 100%
+          transition_length: 500ms
+
+      - globals.set:
+          id: display_awake
+          value: "true"
+
+      - globals.set:
+          id: display_dimmed
+          value: "false"
+
+      - script.execute: display_idle_timer
 
 
+  - id: display_idle_timer
+    mode: restart
+    then:
+      # Dim after 60 seconds without a new motion event
+      - delay: ${idle_timeout}
+
+      - light.turn_on:
+          id: display_backlight
+          brightness: 20%
+          transition_length: 1s
+
+      - globals.set:
+          id: display_dimmed
+          value: "true"
+
+      # Turn off after another 120 seconds
+      - delay: ${sleep_timeout}
+
+      - light.turn_off:
+          id: display_backlight
+          transition_length: 1s
+
+      - globals.set:
+          id: display_awake
+          value: "false"
+
+      - globals.set:
+          id: display_dimmed
+          value: "false"
+        
 # ============================================================
 # FONTS
 # ============================================================
